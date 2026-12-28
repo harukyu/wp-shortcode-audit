@@ -1,9 +1,15 @@
-name: Prerelease
+name: Release downloads
 on:
+  # A matching public WordPress.org package gates the GitHub download.
   push:
+    branches: [main]
     tags: ['v*']
+    paths:
+      - .github/workflows/release.yml
+      - tools/verify_wordpress.py
   release:
     types: [published]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -16,20 +22,58 @@ jobs:
           php-version: '8.3'
           extensions: zip
           coverage: none
-      - run: composer test
-      - run: php tools/package.php
-      - name: Verify tag matches plugin version
+      - name: Test and build the installable ZIP
+        run: |
+          composer test
+          php tools/package.php
+      - name: Verify the public WordPress.org package
         shell: bash
         run: |
+          set -euo pipefail
           version=$(php -r 'require "src/Lexer.php"; require "src/Analyzer.php"; echo Nakaryu\ShortcodeAudit\Analyzer::VERSION;')
-          test "$GITHUB_REF_NAME" = "v$version"
-      - name: Publish prerelease
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            test "$RELEASE_TAG" = "v$version"
+          fi
+          python3 tools/verify_wordpress.py "$version"
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+      - name: Publish matching GitHub release
+        if: github.event_name != 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber
+          set -euo pipefail
+          version=$(php -r 'require "src/Lexer.php"; require "src/Analyzer.php"; echo Nakaryu\ShortcodeAudit\Analyzer::VERSION;')
+          tag="v$version"
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v version="$version" '
+            $1 == "##" && $2 == version { section = 1; next }
+            section && $1 == "##" { exit }
+            section { print }
+          ' CHANGELOG.md > "$notes"
+          test -s "$notes"
+
+          # A draft can be resumed after an interrupted upload. Leave an
+          # already public release alone so later runs cannot rewrite it.
+          if gh release view "$tag" --json isDraft --jq .isDraft > "$RUNNER_TEMP/release-state" 2>/dev/null; then
+            if [ "$(cat "$RUNNER_TEMP/release-state")" = false ]; then
+              echo "Release $tag is already public."
+              exit 0
+            fi
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.zip --prerelease --title "Nakaryu Shortcode Audit $GITHUB_REF_NAME" --notes-file CHANGELOG.md
+            gh release create "$tag" --target "$GITHUB_SHA" \
+              --title "Nakaryu Shortcode Audit $tag" --notes-file "$notes" --draft
           fi
+          gh release upload "$tag" dist/*.zip --clobber
+          gh release edit "$tag" --draft=false
+      - name: Attach download to manually published release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/*.zip --clobber
